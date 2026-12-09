@@ -338,3 +338,115 @@ def test_admin_actions_sit_under_the_admin_check_and_business_updates_do_not(mon
 
 def test_the_shipped_instructions_exist_and_say_who_writes():
     assert "KairaVPN" in assist.PROMPT_FILE.read_text(encoding="utf-8")
+
+
+# -- forwarded from the support account (no Premium) --------------------------------
+
+from aiogram.types import MessageOriginChannel, MessageOriginHiddenUser, MessageOriginUser  # noqa: E402
+
+
+def forwarded(origin, text="Не подключается", chat=ADMIN_CHAT) -> Message:
+    message = Message(message_id=77, date=0, chat=chat, from_user=ADMIN, text=text, forward_origin=origin)
+    object.__setattr__(message, "reply", AsyncMock())
+    return message
+
+
+async def test_forwards_are_taken_only_from_people_and_only_while_drafts_are_on(monkeypatch):
+    monkeypatch.setattr(settings, "support_assist_enabled", True)
+    check = handlers.ForwardedFromPerson()
+    assert await check(forwarded(MessageOriginUser(date=0, sender_user=CUSTOMER))) == {
+        "origin_user": CUSTOMER, "origin_name": "Иван",
+    }
+    assert await check(forwarded(MessageOriginHiddenUser(date=0, sender_user_name="Скрытый"))) == {
+        "origin_user": None, "origin_name": "Скрытый",
+    }
+    channel = MessageOriginChannel(date=0, chat=Chat(id=-100, type="channel"), message_id=1)
+    assert await check(forwarded(channel)) is False
+    assert await check(Message(message_id=1, date=0, chat=ADMIN_CHAT, from_user=ADMIN, text="x")) is False
+    monkeypatch.setattr(settings, "support_assist_enabled", False)
+    assert await check(forwarded(MessageOriginUser(date=0, sender_user=CUSTOMER))) is False
+
+
+async def test_a_forwarded_message_starts_a_conversation_of_that_admin_and_customer(monkeypatch):
+    calls = []
+    monkeypatch.setattr(assist.debounce, "schedule", lambda key, delay, action: calls.append((key, delay)))
+    await handlers.on_forward(forwarded(MessageOriginUser(date=0, sender_user=CUSTOMER)), FakeBot(), CUSTOMER, "Иван")
+    key = assist.forward_key(111111111, 700)
+    assert calls == [(key, assist.FORWARD_DEBOUNCE_SECONDS)]
+    assert assist.conversations.customers[key].username == "ivan"
+    assert [line.who for line in assist.conversations.lines(key)] == ["client"]
+
+
+async def test_a_customer_hidden_in_forwards_still_gets_a_conversation(monkeypatch):
+    monkeypatch.setattr(assist.debounce, "schedule", lambda *a: None)
+    await handlers.on_forward(forwarded(MessageOriginHiddenUser(date=0, sender_user_name="Скрытый")), FakeBot(), None, "Скрытый")
+    key = assist.forward_key(111111111, assist.hidden_id("Скрытый"))
+    assert key[1] < 0 and assist.conversations.customers[key].name == "Скрытый"
+    assert "скрыл" in await assist.customer_facts(key[1])
+
+
+async def test_the_support_accounts_own_forwarded_answer_joins_the_last_conversation(monkeypatch):
+    monkeypatch.setattr(assist.debounce, "schedule", lambda *a: None)
+    bot = FakeBot()
+    await handlers.on_forward(forwarded(MessageOriginUser(date=0, sender_user=CUSTOMER), "Вопрос"), bot, CUSTOMER, "Иван")
+    await handlers.on_forward(forwarded(MessageOriginUser(date=0, sender_user=OWNER), "Ответ поддержки"), bot, OWNER, "Kaira Support")
+    key = assist.forward_key(111111111, 700)
+    assert [(l.who, l.text) for l in assist.conversations.lines(key)] == [("client", "Вопрос"), ("support", "Ответ поддержки")]
+
+
+async def test_a_forwarded_stretch_ending_with_the_support_answer_gets_a_note_not_a_draft(monkeypatch):
+    bot = FakeBot()
+    key = assist.forward_key(111111111, 700)
+    assist.conversations.customers[key] = assist.Customer(700, "Иван", "ivan")
+    assist.conversations.add(key, "client", "Вопрос")
+    assist.conversations.add(key, "support", "Ответ")
+    ask = AsyncMock()
+    monkeypatch.setattr(assist, "ask_codex", ask)
+    await handlers.draft_for(bot, key)
+    ask.assert_not_called()
+    assert bot.sent[0][0] == 111111111 and "черновик не нужен" in bot.sent[0][1]
+
+
+async def test_a_forward_draft_goes_back_to_that_admin_only_with_copy_and_done(monkeypatch):
+    monkeypatch.setattr(settings, "admin_ids_raw", "111111111 222222222")
+    bot = FakeBot()
+    key = assist.forward_key(111111111, 700)
+    assist.conversations.customers[key] = assist.Customer(700, "Иван", "ivan")
+    assist.conversations.add(key, "client", "Не работает")
+    monkeypatch.setattr(assist, "customer_facts", AsyncMock(return_value="Подписка: нет."))
+    monkeypatch.setattr(assist, "ask_codex", AsyncMock(return_value=assist.Draft("Переключите сервер", "", True)))
+    await handlers.draft_for(bot, key)
+    assert [chat for chat, _, _ in bot.sent] == [111111111]
+    _, text, kwargs = bot.sent[0]
+    assert "<pre>Переключите сервер</pre>" in text and "Пересланное" in text
+    buttons = [b for row in kwargs["reply_markup"].inline_keyboard for b in row]
+    assert buttons[0].copy_text.text == "Переключите сервер"
+    datas = [b.callback_data for b in buttons if b.callback_data]
+    assert any(":done:" in d for d in datas) and not any(":send:" in d for d in datas)
+
+
+def test_a_draft_too_long_to_copy_by_button_is_still_shown_to_copy_by_hand():
+    long_reply = "а" * (assist.COPY_BUTTON_LIMIT + 1)
+    pending = make_pending(reply=long_reply, mode="forward")
+    buttons = [b for row in assist.card_keyboard(pending).inline_keyboard for b in row]
+    assert not any(b.copy_text for b in buttons)
+    assert f"<pre>{long_reply}</pre>" in assist.card_html(pending, [], "")
+
+
+async def test_done_records_the_answer_and_closes_the_card_without_sending():
+    bot = FakeBot()
+    pending = assist.drafts.add(make_pending(key=assist.forward_key(111111111, 700), mode="forward", card_html="card", cards=[(111111111, 55)]))
+    await handlers.on_card_button(press("sa:done:d1"), bot)
+    assert bot.sent == [] and pending.status == "sent"
+    assert [l.who for l in assist.conversations.lines(pending.key)] == ["support"]
+
+
+async def test_a_forward_draft_is_never_sent_by_the_bot():
+    bot = FakeBot()
+    assist.remember_connection(connection())
+    pending = assist.drafts.add(make_pending(key=assist.forward_key(111111111, 700), mode="forward", cards=[(111111111, 55)]))
+    await handlers.on_card_button(press("sa:send:d1"), bot)
+    assert bot.sent == [] and pending.status == "open"
+    card = Message(message_id=55, date=0, chat=ADMIN_CHAT, text="card")
+    reply = Message(message_id=56, date=0, chat=ADMIN_CHAT, from_user=ADMIN, text="Свой", reply_to_message=card)
+    assert await handlers.DraftCardReply()(reply) is False

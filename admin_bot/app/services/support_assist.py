@@ -20,6 +20,12 @@ that can run commands, and the prompt carries a stranger's text, so it runs
   * in an empty temporary directory, read-only sandbox, nothing saved;
 and a draft that still looks like it carries a secret is not shown.
 
+Without Telegram Premium there is no Business, so there is a second way in:
+an admin forwards a customer's messages from the support account to admin_bot
+(mode "forward"). The draft comes back to that admin only, with «📋
+Скопировать»; a bot cannot write from someone's account, so the admin pastes
+and sends it in the support account and presses «✅ Отправил».
+
 Everything here is in memory: the last messages of each chat, the drafts and
 their cards. A restart forgets them -- the next customer message starts over,
 and the buttons on an old card say the draft is gone.
@@ -34,6 +40,7 @@ import os
 import re
 import secrets
 import shutil
+import zlib
 import tempfile
 import time
 from collections import deque
@@ -41,7 +48,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 from tgvpn_shared.db import UserRepository
 
 from app.config.settings import settings
@@ -57,6 +64,9 @@ CONTEXT_CHARS = 6000  # of the conversation, newest first, that go to Codex
 REPLY_LIMIT = 2800  # a reply, so that the card showing it stays under Telegram's 4096
 CARD_QUOTE_CHARS = 600  # of the customer's words shown on a card
 NOTE_LIMIT = 300
+COPY_BUTTON_LIMIT = 256  # Telegram's cap on a copy-text button
+FORWARD_DEBOUNCE_SECONDS = 4  # a forwarded batch arrives all at once
+FORWARD_KEY_PREFIX = "fwd:"
 KEEP_DRAFTS = 200
 
 CALLBACK_PREFIX = "sa"
@@ -163,7 +173,25 @@ async def get_connection(bot, connection_id: str | None) -> Connection | None:
 
 # -- the conversation -------------------------------------------------------
 
-ChatKey = tuple[str, int]  # (business connection, customer's chat)
+# (business connection, customer's chat), or for forwarded messages
+# ("fwd:<admin chat>", customer id) -- one conversation per admin and customer.
+ChatKey = tuple[str, int]
+
+
+def forward_key(admin_chat_id: int, customer_id: int) -> ChatKey:
+    return (f"{FORWARD_KEY_PREFIX}{admin_chat_id}", customer_id)
+
+
+def forward_admin_chat(key: ChatKey) -> int | None:
+    if key[0].startswith(FORWARD_KEY_PREFIX):
+        return int(key[0][len(FORWARD_KEY_PREFIX):])
+    return None
+
+
+def hidden_id(name: str) -> int:
+    """A customer who hides their account in forwards has only a name. A negative
+    number never collides with a real Telegram id."""
+    return -1 - zlib.crc32(name.encode("utf-8"))
 
 
 @dataclass
@@ -184,6 +212,9 @@ class Conversations:
     def __init__(self) -> None:
         self._lines: dict[ChatKey, deque[Line]] = {}
         self.customers: dict[ChatKey, Customer] = {}
+        # admin chat -> the customer they forwarded last, and when: the support
+        # account's own messages in the same batch belong to that conversation.
+        self.last_forward: dict[int, tuple[ChatKey, float]] = {}
 
     def add(self, key: ChatKey, who: str, text: str, at: float | None = None) -> None:
         lines = self._lines.setdefault(key, deque(maxlen=HISTORY_LIMIT))
@@ -224,6 +255,8 @@ def describe(message) -> str:
 
 async def customer_facts(telegram_id: int, now: int | None = None) -> str:
     now = int(time.time()) if now is None else now
+    if telegram_id < 0:
+        return "Клиент скрыл свой аккаунт в пересылке — кто он и есть ли подписка, неизвестно."
     try:
         row = await _users.get_user_by_id(telegram_id)
     except Exception:
@@ -416,6 +449,7 @@ class Pending:
     note: str
     needs_reply: bool
     error: str = ""  # set when there is no draft: why, for the operator
+    mode: str = "business"  # business | forward
     card_html: str = ""
     cards: list[tuple[int, int]] = field(default_factory=list)  # (admin chat, message id)
     status: str = "open"  # open | sent | skipped | replaced
@@ -471,28 +505,41 @@ def quote_client(lines: list[Line]) -> str:
 
 
 def card_html(pending: Pending, lines: list[Line], facts: str) -> str:
+    forward = pending.mode == "forward"
+    title = "Пересланное" if forward else "Поддержка"
+    who = customer_label(pending.customer) if pending.customer.id > 0 else escape(pending.customer.name or "без имени")
     parts = [
-        f"💬 <b>Поддержка</b> · {customer_label(pending.customer)}",
+        f"💬 <b>{title}</b> · {who}",
         f"<blockquote>{quote_client(lines)}</blockquote>",
         f"👤 <i>{escape(facts)}</i>",
     ]
     if pending.error:
         parts.append(f"⚠️ <b>Черновика нет:</b> {escape(pending.error)}")
     elif pending.needs_reply and pending.reply:
-        parts.append(f"✍️ <b>Черновик:</b>\n<blockquote>{escape(pending.reply)}</blockquote>")
+        # In forward mode the admin copies it: a code block copies whole with a tap.
+        body = f"<pre>{escape(pending.reply)}</pre>" if forward else f"<blockquote>{escape(pending.reply)}</blockquote>"
+        parts.append(f"✍️ <b>Черновик:</b>\n{body}")
     else:
         parts.append("🤐 <b>Похоже, отвечать не нужно.</b>" + (
             f"\n<blockquote>{escape(pending.reply)}</blockquote>" if pending.reply else ""
         ))
     if pending.note:
         parts.append(f"📝 {escape(pending.note)}")
-    parts.append("<i>Свой текст — ответом (reply) на это сообщение.</i>")
+    if forward:
+        parts.append("<i>Скопируйте, отправьте клиенту из аккаунта поддержки и нажмите «✅ Отправил».</i>")
+    else:
+        parts.append("<i>Свой текст — ответом (reply) на это сообщение.</i>")
     return "\n\n".join(parts)
 
 
 def card_keyboard(pending: Pending) -> InlineKeyboardMarkup:
     rows = []
-    if pending.reply and not pending.error:
+    has_draft = bool(pending.reply) and not pending.error
+    if has_draft and pending.mode == "forward":
+        if len(pending.reply) <= COPY_BUTTON_LIMIT:
+            rows.append([InlineKeyboardButton(text="📋 Скопировать", copy_text=CopyTextButton(text=pending.reply))])
+        rows.append([InlineKeyboardButton(text="✅ Отправил", callback_data=f"{CALLBACK_PREFIX}:done:{pending.id}")])
+    elif has_draft:
         rows.append([InlineKeyboardButton(text="✅ Отправить", callback_data=f"{CALLBACK_PREFIX}:send:{pending.id}")])
     rows.append([
         InlineKeyboardButton(

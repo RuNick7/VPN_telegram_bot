@@ -7,9 +7,10 @@ Two routers, because the two halves are reached by different people:
   being made or changed, and every message in the support account's private
   chats. These come from customers, so it sits outside the admin router: its
   access check would answer a customer «Доступ запрещен».
-* `router` takes what admins do with a draft -- the buttons on its card and a
-  reply to the card -- and is included under the admin router, so only an
-  admin gets to send anything to a customer.
+* `router` takes what admins do -- the buttons on a card, a reply to a card,
+  and customers' messages an admin forwards from the support account when it
+  has no Premium (and so no Business) -- and is included under the admin
+  router, so only an admin gets to draft for or send to a customer.
 
 See app/services/support_assist.py for what is kept and why Codex.
 """
@@ -92,11 +93,17 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 async def draft_for(bot: Bot, key: assist.ChatKey, previous: str = "") -> None:
     lines = assist.conversations.lines(key)
     customer = assist.conversations.customers.get(key)
+    admin_chat = assist.forward_admin_chat(key)
     if not lines or lines[-1].who != "client" or customer is None:
+        if admin_chat is not None and lines and lines[-1].who == "support":
+            # The admin forwarded a stretch that ends with the support account's
+            # own answer: say why no draft is coming rather than stay silent.
+            await bot.send_message(admin_chat, "ℹ️ Последнее пересланное сообщение — ответ поддержки, черновик не нужен.")
         return
     facts = await assist.customer_facts(customer.id)
     pending = assist.Pending(
-        id=assist.new_draft_id(), key=key, customer=customer, reply="", note="", needs_reply=True
+        id=assist.new_draft_id(), key=key, customer=customer, reply="", note="", needs_reply=True,
+        mode="forward" if admin_chat is not None else "business",
     )
     try:
         prompt = assist.build_prompt(assist.load_instructions(), facts, lines, previous)
@@ -115,7 +122,8 @@ async def draft_for(bot: Bot, key: assist.ChatKey, previous: str = "") -> None:
     assist.drafts.add(pending)
     pending.card_html = assist.card_html(pending, lines, facts)
     keyboard = assist.card_keyboard(pending)
-    for chat_id in settings.admin_ids:
+    # A forwarded conversation is one admin's: the draft goes back to them only.
+    for chat_id in [admin_chat] if admin_chat is not None else settings.admin_ids:
         try:
             sent = await bot.send_message(chat_id, pending.card_html, reply_markup=keyboard, disable_web_page_preview=True)
             pending.cards.append((chat_id, sent.message_id))
@@ -181,9 +189,15 @@ async def on_card_button(callback: CallbackQuery, bot: Bot) -> None:
         return
     admin = callback.from_user.full_name if callback.from_user else "админ"
 
-    if action == "send":
+    if action == "send" and pending.mode == "business":
         problem = await send_reply(bot, pending, pending.reply, admin, own=False)
         await callback.answer(problem or "Отправлено", show_alert=bool(problem))
+    elif action == "done" and pending.mode == "forward":
+        # The admin sent it themselves from the support account; remember it as
+        # said, so the next forwarded message is answered in its light.
+        assist.conversations.add(pending.key, "support", pending.reply)
+        await _close(bot, pending, "sent", f"✅ Отправлено из аккаунта поддержки · {escape(admin)}")
+        await callback.answer("Отмечено")
     elif action == "skip":
         await _close(bot, pending, "skipped", f"✖️ Без ответа · {escape(admin)}")
         await callback.answer("Ок, не отвечаем")
@@ -203,7 +217,9 @@ class DraftCardReply(BaseFilter):
         if replied is None:
             return False
         pending = assist.drafts.by_card(message.chat.id, replied.message_id)
-        if pending is None or pending.status != "open":
+        # A forwarded conversation cannot be answered from here: the bot cannot
+        # write from the support account.
+        if pending is None or pending.status != "open" or pending.mode != "business":
             return False
         return {"pending": pending}
 
@@ -213,3 +229,52 @@ async def on_card_reply(message: Message, bot: Bot, pending: assist.Pending) -> 
     admin = message.from_user.full_name if message.from_user else "админ"
     problem = await send_reply(bot, pending, message.text, admin, own=True)
     await message.reply(f"⚠️ {escape(problem)}" if problem else "✅ Отправлено клиенту.")
+
+
+# -- forwarded from the support account (no Premium, no Business) -------------
+
+
+class ForwardedFromPerson(BaseFilter):
+    """A message an admin forwarded from a person's chat, while drafts are on."""
+
+    async def __call__(self, message: Message) -> bool | dict:
+        if not settings.support_assist_enabled:
+            return False
+        origin = message.forward_origin
+        if origin is None:
+            return False
+        if origin.type == "user":
+            return {"origin_user": origin.sender_user, "origin_name": origin.sender_user.full_name}
+        if origin.type == "hidden_user":
+            return {"origin_user": None, "origin_name": origin.sender_user_name}
+        return False  # a channel or a group: not a customer
+
+
+@router.message(ForwardedFromPerson())
+async def on_forward(message: Message, bot: Bot, origin_user, origin_name: str) -> None:
+    admin_chat = message.chat.id
+    text = assist.describe(message)
+    now = time.time()
+
+    if origin_user is not None and assist.is_support_owner(origin_user):
+        # The support account's own answer, forwarded along with the customer's
+        # messages: it belongs to the conversation forwarded just before it.
+        last = assist.conversations.last_forward.get(admin_chat)
+        if last is None or now - last[1] > assist.HISTORY_TTL:
+            await message.reply("Это сообщение самой поддержки. Перешлите сначала сообщение клиента.")
+            return
+        key = last[0]
+        assist.conversations.add(key, "support", text, at=now)
+        assist.conversations.last_forward[admin_chat] = (key, now)
+        assist.debounce.schedule(key, assist.FORWARD_DEBOUNCE_SECONDS, lambda: draft_for(bot, key))
+        return
+
+    if origin_user is not None:
+        customer = assist.Customer(id=origin_user.id, name=origin_user.full_name, username=origin_user.username or "")
+    else:
+        customer = assist.Customer(id=assist.hidden_id(origin_name), name=origin_name, username="")
+    key = assist.forward_key(admin_chat, customer.id)
+    assist.conversations.customers[key] = customer
+    assist.conversations.add(key, "client", text, at=now)
+    assist.conversations.last_forward[admin_chat] = (key, now)
+    assist.debounce.schedule(key, assist.FORWARD_DEBOUNCE_SECONDS, lambda: draft_for(bot, key))
