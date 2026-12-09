@@ -112,7 +112,8 @@ async def draft_for(bot: Bot, key: assist.ChatKey, previous: str = "") -> None:
         mode="forward" if admin_chat is not None else "business",
     )
     try:
-        prompt = assist.build_prompt(assist.load_instructions(), facts, lines, previous)
+        examples = await assist.similar_examples(lines)
+        prompt = assist.build_prompt(assist.load_instructions(), facts, lines, previous, examples)
         draft = await assist.ask_codex(prompt)
         pending.reply, pending.note, pending.needs_reply = draft.reply, draft.note, draft.needs_reply
     except assist.DraftError as exc:
@@ -137,7 +138,7 @@ async def draft_for(bot: Bot, key: assist.ChatKey, previous: str = "") -> None:
             logger.exception("Could not show a support draft to admin %s", chat_id)
 
 
-async def _close(bot: Bot, pending: assist.Pending, status: str, footer: str) -> None:
+async def _close(bot: Bot, pending: assist.Pending, status: str, footer: str, keyboard=None) -> None:
     """Take the buttons off every copy of the card and say what happened."""
     pending.status = status
     for chat_id, message_id in pending.cards:
@@ -146,7 +147,7 @@ async def _close(bot: Bot, pending: assist.Pending, status: str, footer: str) ->
                 text=pending.card_html + "\n\n" + footer,
                 chat_id=chat_id,
                 message_id=message_id,
-                reply_markup=None,
+                reply_markup=keyboard,
                 disable_web_page_preview=True,
             )
         except TelegramBadRequest:
@@ -172,14 +173,24 @@ async def send_reply(bot: Bot, pending: assist.Pending, text: str, admin_name: s
     except TelegramBadRequest as exc:
         logger.warning("Support reply to %s refused: %s", pending.key, exc)
         return f"Telegram не принял ответ: {exc.message}"
+    footer = f"✅ Отправлено · {escape(admin_name)} · {time.strftime('%H:%M')}"
+    await _record_sent(bot, pending, text, footer, edited=own and text != pending.reply)
+    return None
+
+
+async def _record_sent(bot: Bot, pending: assist.Pending, text: str, footer: str, edited: bool) -> None:
+    """
+    An answer went out: keep it as an example for the next drafts, remember it
+    in the conversation, and close the card with «📌 В базу» on it.
+    """
+    lines = assist.conversations.lines(pending.key)
+    pending.example_id = await assist.remember_answer(lines, pending.customer, text, edited)
     assist.conversations.add(pending.key, "support", text)
-    stamp = time.strftime("%H:%M")
-    footer = f"✅ Отправлено · {escape(admin_name)} · {stamp}"
-    if own:
+    if edited:
         shown = text if len(text) <= 300 else text[:300] + "…"
         footer += f"\n<blockquote>{escape(shown)}</blockquote>"
-    await _close(bot, pending, "sent", footer)
-    return None
+    keyboard = assist.pin_keyboard(pending.example_id) if pending.example_id else None
+    await _close(bot, pending, "sent", footer, keyboard)
 
 
 # -- what admins do with a card -----------------------------------------------
@@ -189,6 +200,9 @@ async def send_reply(bot: Bot, pending: assist.Pending, text: str, admin_name: s
 async def on_card_button(callback: CallbackQuery, bot: Bot) -> None:
     parts = (callback.data or "").split(":")
     action, draft_id = (parts[1], parts[2]) if len(parts) == 3 else ("", "")
+    if action == "pin":
+        await _pin(callback, draft_id)
+        return
     pending = assist.drafts.get(draft_id)
     if pending is None or pending.status != "open":
         await callback.answer("Этот черновик уже неактуален.", show_alert=True)
@@ -201,8 +215,7 @@ async def on_card_button(callback: CallbackQuery, bot: Bot) -> None:
     elif action == "done" and pending.mode == "forward":
         # The admin sent it themselves from the support account; remember it as
         # said, so the next forwarded message is answered in its light.
-        assist.conversations.add(pending.key, "support", pending.reply)
-        await _close(bot, pending, "sent", f"✅ Отправлено из аккаунта поддержки · {escape(admin)}")
+        await _record_sent(bot, pending, pending.reply, f"✅ Отправлено из аккаунта поддержки · {escape(admin)}", edited=False)
         await callback.answer("Отмечено")
     elif action == "skip":
         await _close(bot, pending, "skipped", f"✖️ Без ответа · {escape(admin)}")
@@ -215,6 +228,19 @@ async def on_card_button(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
 
 
+async def _pin(callback: CallbackQuery, example_id: str) -> None:
+    """«📌 В базу»: this answer is the way to answer such a question."""
+    if not example_id.isdigit() or not await assist.pin_example(int(example_id)):
+        await callback.answer("Этого ответа в базе уже нет.", show_alert=True)
+        return
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+    await callback.answer("📌 Ответ отмечен как эталон")
+
+
 class DraftCardReply(BaseFilter):
     """A reply to a draft card that is still open. Hands the draft over."""
 
@@ -223,9 +249,7 @@ class DraftCardReply(BaseFilter):
         if replied is None:
             return False
         pending = assist.drafts.by_card(message.chat.id, replied.message_id)
-        # A forwarded conversation cannot be answered from here: the bot cannot
-        # write from the support account.
-        if pending is None or pending.status != "open" or pending.mode != "business":
+        if pending is None or pending.status != "open":
             return False
         return {"pending": pending}
 
@@ -233,6 +257,15 @@ class DraftCardReply(BaseFilter):
 @router.message(DraftCardReply(), F.text, ~F.text.startswith("/"))
 async def on_card_reply(message: Message, bot: Bot, pending: assist.Pending) -> None:
     admin = message.from_user.full_name if message.from_user else "админ"
+    if pending.mode == "forward":
+        # The bot cannot write from the support account: this is what the admin
+        # sent there instead of the draft. Kept as a correction.
+        await _record_sent(
+            bot, pending, message.text, f"✅ Отправлен свой вариант · {escape(admin)}",
+            edited=message.text != pending.reply,
+        )
+        await message.reply("✅ Запомнил ваш вариант ответа.")
+        return
     problem = await send_reply(bot, pending, message.text, admin, own=True)
     await message.reply(f"⚠️ {escape(problem)}" if problem else "✅ Отправлено клиенту.")
 
@@ -305,8 +338,15 @@ async def on_forward_from_support_account(message: Message, bot: Bot, origin_use
 async def on_card_button_from_support_account(callback: CallbackQuery, bot: Bot) -> None:
     """Only the buttons of the support account's own forward cards."""
     parts = (callback.data or "").split(":")
-    pending = assist.drafts.get(parts[2]) if len(parts) == 3 else None
     card = callback.message
+    if len(parts) == 3 and parts[1] == "pin":
+        # «📌 В базу» on a card in its own chat with the bot.
+        if card is not None and callback.from_user is not None and card.chat.id == callback.from_user.id:
+            await _pin(callback, parts[2])
+        else:
+            await callback.answer("Недоступно.", show_alert=True)
+        return
+    pending = assist.drafts.get(parts[2]) if len(parts) == 3 else None
     own = (
         pending is not None
         and pending.mode == "forward"
@@ -317,3 +357,11 @@ async def on_card_button_from_support_account(callback: CallbackQuery, bot: Bot)
         await callback.answer("Недоступно.", show_alert=True)
         return
     await on_card_button(callback, bot)
+
+
+@support_account_router.message(FromSupportAccount(), DraftCardReply(), F.text, ~F.text.startswith("/"))
+async def on_card_reply_from_support_account(message: Message, bot: Bot, pending: assist.Pending) -> None:
+    """Its own text instead of the draft, as a reply to a card in its own chat."""
+    if pending.mode != "forward":
+        return
+    await on_card_reply(message, bot, pending)

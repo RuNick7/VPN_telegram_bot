@@ -27,8 +27,37 @@ CUSTOMER_CHAT = Chat(id=700, type="private")
 ADMIN_CHAT = Chat(id=111111111, type="private")
 
 
+class FakeExamples:
+    """support_assist_examples without Postgres."""
+
+    def __init__(self):
+        self.added = []
+        self.pinned = []
+        self.found = []
+        self.asked = None
+
+    async def add_example(self, question, answer, edited):
+        self.added.append((question, answer, edited))
+        return len(self.added)
+
+    async def pin(self, example_id):
+        self.pinned.append(example_id)
+        return example_id <= len(self.added)
+
+    async def similar(self, question, limit=4):
+        self.asked = (question, limit)
+        return self.found
+
+
+@pytest.fixture
+def examples(monkeypatch):
+    fake = FakeExamples()
+    monkeypatch.setattr(assist, "_examples", fake)
+    return fake
+
+
 @pytest.fixture(autouse=True)
-def fresh_state(monkeypatch):
+def fresh_state(monkeypatch, examples):
     monkeypatch.setattr(assist, "connections", {})
     monkeypatch.setattr(assist, "conversations", assist.Conversations())
     monkeypatch.setattr(assist, "drafts", assist.Drafts())
@@ -441,15 +470,23 @@ async def test_done_records_the_answer_and_closes_the_card_without_sending():
     assert [l.who for l in assist.conversations.lines(pending.key)] == ["support"]
 
 
-async def test_a_forward_draft_is_never_sent_by_the_bot():
+async def test_a_forward_draft_is_never_sent_by_the_bot(examples):
     bot = FakeBot()
     assist.remember_connection(connection())
-    pending = assist.drafts.add(make_pending(key=assist.forward_key(111111111, 700), mode="forward", cards=[(111111111, 55)]))
+    key = assist.forward_key(111111111, 700)
+    assist.conversations.add(key, "client", "Не работает")
+    pending = assist.drafts.add(make_pending(key=key, mode="forward", card_html="c", cards=[(111111111, 55)]))
     await handlers.on_card_button(press("sa:send:d1"), bot)
     assert bot.sent == [] and pending.status == "open"
+
+    # A reply to a forward card is what the admin sent instead: kept, not sent.
     card = Message(message_id=55, date=0, chat=ADMIN_CHAT, text="card")
     reply = Message(message_id=56, date=0, chat=ADMIN_CHAT, from_user=ADMIN, text="Свой", reply_to_message=card)
-    assert await handlers.DraftCardReply()(reply) is False
+    object.__setattr__(reply, "reply", AsyncMock())
+    found = await handlers.DraftCardReply()(reply)
+    await handlers.on_card_reply(reply, bot, found["pending"])
+    assert bot.sent == [] and pending.status == "sent"
+    assert examples.added == [("Не работает", "Свой", True)]
 
 
 # -- the support account forwards without being an admin ----------------------------
@@ -546,3 +583,102 @@ def test_the_support_accounts_router_comes_before_the_admin_check_only_when_on(m
     assert order.index(handlers.support_account_router) < order.index(admin_router)
     monkeypatch.setattr(settings, "support_assist_enabled", False)
     assert handlers.support_account_router not in routers.get_all_routers()
+
+
+
+# -- the library of answers -------------------------------------------------------
+
+
+def test_what_is_kept_carries_nothing_personal():
+    text = (
+        "Иван, ваша ссылка https://sub.kairavpn.pro/AbCdEf123 не работает, пишите на ivan@mail.ru "
+        "или +7 (912) 345-67-89, ваш id 7634241814, конфиг vless://uuid@host:443?x=1, "
+        "uuid 3f2b8c1e-1234-4abc-9def-0123456789ab, @ivan_petrov, а бот — @kairavpn_bot. Цена 89 ₽."
+    )
+    kept = assist.scrub(text, names=("Иван", "ivan_petrov"))
+    for gone in ("AbCdEf123", "ivan@mail.ru", "345-67-89", "7634241814", "vless://", "3f2b8c1e", "@ivan_petrov", "Иван"):
+        assert gone not in kept
+    assert "@kairavpn_bot" in kept and "89 ₽" in kept and "<ссылка на подписку>" in kept
+
+
+async def test_a_sent_draft_is_kept_and_the_card_offers_to_pin_it(examples):
+    bot = FakeBot()
+    assist.remember_connection(connection())
+    key = ("bc1", 700)
+    assist.conversations.add(key, "client", "Иван тут: не подключается")
+    pending = assist.drafts.add(make_pending(card_html="card", cards=[(111111111, 55)]))
+    await handlers.on_card_button(press("sa:send:d1"), bot)
+    assert examples.added == [("<клиент> тут: не подключается", "Попробуйте <другой> сервер", False)]
+    assert pending.example_id == 1
+    keyboard = bot.edited[0][3]["reply_markup"]
+    assert keyboard.inline_keyboard[0][0].callback_data == "sa:pin:1"
+
+
+async def test_an_admins_own_text_is_kept_as_a_correction(examples):
+    bot = FakeBot()
+    assist.remember_connection(connection())
+    assist.conversations.add(("bc1", 700), "client", "Вопрос")
+    pending = assist.drafts.add(make_pending(card_html="card", cards=[(111111111, 55)]))
+    await handlers.send_reply(bot, pending, "Мой ответ", "Анна", own=True)
+    assert examples.added == [("Вопрос", "Мой ответ", True)]
+
+
+async def test_done_on_a_forward_card_keeps_the_draft_as_sent(examples):
+    bot = FakeBot()
+    key = assist.forward_key(111111111, 700)
+    assist.conversations.add(key, "client", "Вопрос")
+    assist.drafts.add(make_pending(key=key, mode="forward", card_html="c", cards=[(111111111, 55)]))
+    await handlers.on_card_button(press("sa:done:d1"), bot)
+    assert examples.added == [("Вопрос", "Попробуйте <другой> сервер", False)]
+    assert bot.edited[0][3]["reply_markup"].inline_keyboard[0][0].text == "📌 В базу"
+
+
+async def test_pin_marks_the_answer_and_takes_the_button_away(examples):
+    examples.added.append(("q", "a", False))
+    callback = press("sa:pin:1")
+    card = Message(message_id=55, date=0, chat=ADMIN_CHAT, text="card")
+    object.__setattr__(card, "edit_reply_markup", AsyncMock())
+    object.__setattr__(callback, "message", card)
+    await handlers.on_card_button(callback, FakeBot())
+    assert examples.pinned == [1]
+    card.edit_reply_markup.assert_awaited_once()
+
+    missing = press("sa:pin:99")
+    await handlers.on_card_button(missing, FakeBot())
+    assert missing.answer.await_args.kwargs["show_alert"] is True
+
+
+async def test_the_support_account_pins_only_in_its_own_chat(examples):
+    examples.added.append(("q", "a", False))
+    own = account_press("sa:pin:1", 500, 55)
+    object.__setattr__(own.message, "edit_reply_markup", AsyncMock())
+    await handlers.on_card_button_from_support_account(own, FakeBot())
+    assert examples.pinned == [1]
+    other = account_press("sa:pin:1", 111111111, 55)
+    await handlers.on_card_button_from_support_account(other, FakeBot())
+    assert examples.pinned == [1]
+    assert other.answer.await_args.kwargs["show_alert"] is True
+
+
+async def test_similar_answers_go_into_the_prompt(monkeypatch, examples):
+    examples.found = [
+        {"question": "Не работает YouTube", "answer": "Переключите сервер", "pinned": True, "edited": False},
+    ]
+    key = ("bc1", 700)
+    assist.conversations.customers[key] = assist.Customer(700, "Иван", "ivan")
+    assist.conversations.add(key, "client", "Не грузит YouTube")
+    monkeypatch.setattr(assist, "customer_facts", AsyncMock(return_value="Подписка: нет."))
+    ask = AsyncMock(return_value=assist.Draft("Ответ", "", True))
+    monkeypatch.setattr(assist, "ask_codex", ask)
+    await handlers.draft_for(FakeBot(), key)
+    prompt = ask.await_args.args[0]
+    assert examples.asked == ("Не грузит YouTube", settings.support_assist_examples)
+    assert "Как поддержка уже отвечала" in prompt and "Ответ (эталон)" in prompt
+    assert prompt.index("Как поддержка уже отвечала") < prompt.index("## Переписка")
+
+
+async def test_with_examples_off_nothing_is_kept_or_looked_up(monkeypatch, examples):
+    monkeypatch.setattr(settings, "support_assist_examples", 0)
+    assert await assist.similar_examples([assist.Line("client", "q", 0)]) == []
+    assert await assist.remember_answer([assist.Line("client", "q", 0)], assist.Customer(1, "x", ""), "a", False) is None
+    assert examples.added == [] and examples.asked is None
