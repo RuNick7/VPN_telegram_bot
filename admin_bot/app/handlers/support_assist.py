@@ -1,7 +1,7 @@
 """
 The support account's chats, through Telegram Business: drafts for admins.
 
-Two routers, because the two halves are reached by different people:
+Three routers, because they are reached by different people:
 
 * `business_router` takes the Business updates themselves -- a connection
   being made or changed, and every message in the support account's private
@@ -11,6 +11,11 @@ Two routers, because the two halves are reached by different people:
   and customers' messages an admin forwards from the support account when it
   has no Premium (and so no Business) -- and is included under the admin
   router, so only an admin gets to draft for or send to a customer.
+* `support_account_router` lets the support account itself do the one thing
+  it needs without being an admin: forward its customers' messages (only it
+  has those chats) and press the buttons on the cards that come back to it.
+  It sits before the admin router, whose access check would otherwise answer
+  «Доступ запрещен».
 
 See app/services/support_assist.py for what is kept and why Codex.
 """
@@ -33,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 business_router = Router(name="support_assist_business")
 router = Router(name="support_assist_admin")
+support_account_router = Router(name="support_assist_account")
 
 
 async def _tell_admins(bot: Bot, text: str) -> None:
@@ -278,3 +284,36 @@ async def on_forward(message: Message, bot: Bot, origin_user, origin_name: str) 
     assist.conversations.add(key, "client", text, at=now)
     assist.conversations.last_forward[admin_chat] = (key, now)
     assist.debounce.schedule(key, assist.FORWARD_DEBOUNCE_SECONDS, lambda: draft_for(bot, key))
+
+
+# -- the support account itself, without admin rights -------------------------
+
+
+class FromSupportAccount(BaseFilter):
+    """The sender is the support account (SUPPORT_ASSIST_OWNER) and drafts are on."""
+
+    async def __call__(self, event) -> bool:
+        return settings.support_assist_enabled and assist.is_support_owner(getattr(event, "from_user", None))
+
+
+@support_account_router.message(FromSupportAccount(), ForwardedFromPerson())
+async def on_forward_from_support_account(message: Message, bot: Bot, origin_user, origin_name: str) -> None:
+    await on_forward(message, bot, origin_user, origin_name)
+
+
+@support_account_router.callback_query(FromSupportAccount(), F.data.startswith(f"{assist.CALLBACK_PREFIX}:"))
+async def on_card_button_from_support_account(callback: CallbackQuery, bot: Bot) -> None:
+    """Only the buttons of the support account's own forward cards."""
+    parts = (callback.data or "").split(":")
+    pending = assist.drafts.get(parts[2]) if len(parts) == 3 else None
+    card = callback.message
+    own = (
+        pending is not None
+        and pending.mode == "forward"
+        and card is not None
+        and (card.chat.id, card.message_id) in pending.cards
+    )
+    if not own:
+        await callback.answer("Недоступно.", show_alert=True)
+        return
+    await on_card_button(callback, bot)

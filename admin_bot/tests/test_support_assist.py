@@ -450,3 +450,99 @@ async def test_a_forward_draft_is_never_sent_by_the_bot():
     card = Message(message_id=55, date=0, chat=ADMIN_CHAT, text="card")
     reply = Message(message_id=56, date=0, chat=ADMIN_CHAT, from_user=ADMIN, text="Свой", reply_to_message=card)
     assert await handlers.DraftCardReply()(reply) is False
+
+
+# -- the support account forwards without being an admin ----------------------------
+
+from contextlib import contextmanager  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+from aiogram import Bot, Dispatcher  # noqa: E402
+from aiogram.types import Update  # noqa: E402
+
+
+@contextmanager
+def dispatcher_with(*routers_):
+    """A fresh Dispatcher over module-level routers that other tests may have attached."""
+    saved = [(r, r._parent_router) for r in routers_]
+    for r, _ in saved:
+        r._parent_router = None
+    dp = Dispatcher()
+    for r in routers_:
+        dp.include_router(r)
+    try:
+        yield dp
+    finally:
+        for r, parent in saved:
+            r._parent_router = parent
+
+
+def support_chat_forward(sender: User) -> Update:
+    chat = Chat(id=sender.id, type="private")
+    return Update(update_id=1, message=Message(
+        message_id=5, date=0, chat=chat, from_user=sender, text="Не работает",
+        forward_origin=MessageOriginUser(date=0, sender_user=CUSTOMER),
+    ))
+
+
+async def run_through_bot(update: Update, monkeypatch):
+    from app.bot import routers
+
+    monkeypatch.setattr(settings, "support_assist_enabled", True)
+    scheduled = []
+    monkeypatch.setattr(assist.debounce, "schedule", lambda key, delay, action: scheduled.append(key))
+    bot = Bot(token="123456:TEST")
+    try:
+        with dispatcher_with(*routers.get_all_routers()) as dp, \
+             patch("app.middlewares.admin_auth.check_admin_access", AsyncMock(return_value=False)), \
+             patch.object(Message, "answer", AsyncMock()) as denied:
+            await dp.feed_update(bot, update)
+    finally:
+        await bot.session.close()
+    return scheduled, denied
+
+
+async def test_the_support_account_forwards_without_being_an_admin(monkeypatch):
+    monkeypatch.setattr(settings, "support_assist_owner", "500")
+    scheduled, denied = await run_through_bot(support_chat_forward(OWNER), monkeypatch)
+    assert scheduled == [assist.forward_key(500, 700)]
+    denied.assert_not_awaited()
+
+
+async def test_a_strangers_forward_is_still_refused(monkeypatch):
+    scheduled, denied = await run_through_bot(support_chat_forward(STRANGER), monkeypatch)
+    assert scheduled == []
+    denied.assert_awaited_once()
+
+
+def account_press(data: str, chat_id: int, message_id: int) -> CallbackQuery:
+    card = Message(message_id=message_id, date=0, chat=Chat(id=chat_id, type="private"), text="card")
+    callback = CallbackQuery(id="1", from_user=OWNER, chat_instance="c", data=data, message=card)
+    object.__setattr__(callback, "answer", AsyncMock())
+    return callback
+
+
+async def test_the_support_account_presses_only_its_own_forward_cards():
+    bot = FakeBot()
+    mine = assist.drafts.add(make_pending(
+        id="m1", key=assist.forward_key(500, 700), mode="forward", card_html="c", cards=[(500, 55)],
+    ))
+    await handlers.on_card_button_from_support_account(account_press("sa:done:m1", 500, 55), bot)
+    assert mine.status == "sent"
+
+    business = assist.drafts.add(make_pending(id="b1", card_html="c", cards=[(111111111, 66)]))
+    callback = account_press("sa:send:b1", 500, 66)
+    await handlers.on_card_button_from_support_account(callback, bot)
+    assert business.status == "open" and bot.sent == []
+    assert callback.answer.await_args.kwargs["show_alert"] is True
+
+
+def test_the_support_accounts_router_comes_before_the_admin_check_only_when_on(monkeypatch):
+    from app.bot import routers
+    from app.handlers.admin import router as admin_router
+
+    monkeypatch.setattr(settings, "support_assist_enabled", True)
+    order = routers.get_all_routers()
+    assert order.index(handlers.support_account_router) < order.index(admin_router)
+    monkeypatch.setattr(settings, "support_assist_enabled", False)
+    assert handlers.support_account_router not in routers.get_all_routers()
