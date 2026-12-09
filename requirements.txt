@@ -14,5 +14,11 @@ python-dotenv~=1.2
 remnawave-api~=1.1.3
 yookassa~=3.5.0
 
+# OpenAI's Codex CLI, as OpenAI ships it for Python: the binary, nothing else.
+# admin_bot runs `codex exec` for reply drafts on the operator's ChatGPT plan
+# (app/services/support_assist.py). Pinned exactly: the flags it is called
+# with are the CLI's, and a new release is checked before it is taken.
+openai-codex-cli-bin==0.174.0
+
 # Shared repository layer, Remnawave client, and settings (admin_bot + user_bot)
 -e ./shared

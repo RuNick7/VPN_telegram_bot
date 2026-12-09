@@ -47,6 +47,11 @@ services:
       WEBHOOK_HOST: 0.0.0.0
     ports:
       - "${WEBHOOK_HOST_PORT:-8000}:8000"
+    volumes:
+      # Codex's ChatGPT sign-in for admin_bot's reply drafts (SUPPORT_ASSIST_*).
+      # A volume so it survives rebuilds; sign in once with
+      #   docker compose exec -u codex -e CODEX_HOME=/codex bots codex login --device-auth
+      - codex-home:/codex
     depends_on:
       postgres:
         condition: service_healthy
@@ -94,6 +99,8 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-tgvpn}:${POSTGRES_PASSWORD:-tgvpn}@postgres:5432/${POSTGRES_DB:-tgvpn}
+    volumes:
+      - codex-home:/codex
     depends_on:
       postgres:
         condition: service_healthy
@@ -137,3 +144,4 @@ services:
 
 volumes:
   postgres-data:
+  codex-home:

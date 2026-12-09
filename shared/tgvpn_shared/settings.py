@@ -162,6 +162,33 @@ class Settings(BaseSettings):
     # report a customer sends. Kept raw for the same reason as ADMIN_IDS.
     node_log_agents: str = Field("", validation_alias="NODE_LOG_AGENTS")
 
+    # -- Reply drafts for the support account ------------------------------
+    # The support account (SUPPORT_URL, @KairaSupp) connects admin_bot as its
+    # Telegram Business chatbot. admin_bot then sees customers' messages to it,
+    # asks Codex -- signed in with the operator's ChatGPT plan -- for a draft,
+    # and shows the draft in the admins' chats; only an admin's press sends it,
+    # from the support account. See admin_bot/app/services/support_assist.py.
+    support_assist_enabled: bool = Field(False, validation_alias="SUPPORT_ASSIST_ENABLED")
+    # Whose business connection is trusted: a numeric Telegram id or @username.
+    # Empty means the username in SUPPORT_URL. Any Premium user can connect any
+    # bot that has Business Mode on, so a connection from anyone else is ignored.
+    support_assist_owner: str = Field("", validation_alias="SUPPORT_ASSIST_OWNER")
+    # Codex's home: its ChatGPT sign-in (auth.json) lives here. A volume in
+    # docker-compose.yml, owned by the account Codex runs as.
+    support_assist_codex_home: str = Field("/codex", validation_alias="SUPPORT_ASSIST_CODEX_HOME")
+    # The OS account Codex runs as when admin_bot runs as root (the container).
+    # Separate so a customer's message that talks Codex into running commands
+    # still cannot read the bot's environment, with every secret in it.
+    support_assist_run_as: str = Field("codex", validation_alias="SUPPORT_ASSIST_RUN_AS")
+    # Empty: Codex's own default model for the plan.
+    support_assist_model: str = Field("", validation_alias="SUPPORT_ASSIST_MODEL")
+    # Instructions and facts for the drafts. Empty: the file shipped with the bot.
+    support_assist_prompt_file: str = Field("", validation_alias="SUPPORT_ASSIST_PROMPT_FILE")
+    # Quiet time after a customer's last message before a draft is asked for,
+    # so three messages in a row get one answer instead of three.
+    support_assist_debounce_seconds: int = Field(20, validation_alias="SUPPORT_ASSIST_DEBOUNCE_SECONDS")
+    support_assist_timeout_seconds: int = Field(180, validation_alias="SUPPORT_ASSIST_TIMEOUT_SECONDS")
+
     # -- Outgoing mail -----------------------------------------------------
     # The same SMTP account the website uses, read from the same keys, because
     # both now send to customers: the site sends sign-in links, the bot sends
