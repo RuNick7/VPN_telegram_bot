@@ -188,6 +188,9 @@ class Settings(BaseSettings):
     # so three messages in a row get one answer instead of three.
     support_assist_debounce_seconds: int = Field(20, validation_alias="SUPPORT_ASSIST_DEBOUNCE_SECONDS")
     support_assist_timeout_seconds: int = Field(180, validation_alias="SUPPORT_ASSIST_TIMEOUT_SECONDS")
+    # How many past answers to similar questions go into each draft's prompt
+    # (table support_assist_examples). 0 stops both using and saving them.
+    support_assist_examples: int = Field(4, validation_alias="SUPPORT_ASSIST_EXAMPLES")
 
     # -- Outgoing mail -----------------------------------------------------
     # The same SMTP account the website uses, read from the same keys, because

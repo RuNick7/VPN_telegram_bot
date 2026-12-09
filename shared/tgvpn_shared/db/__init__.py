@@ -10,6 +10,7 @@ from .enforcement import EnforcementRepository
 from .account_links import AccountLinkRepository
 from .email_verifications import EmailVerificationRepository
 from .support import SupportRepository
+from .support_assist import SupportAssistRepository
 from .vpncheck_reports import VpncheckReportRepository
 
 __all__ = [
@@ -27,5 +28,6 @@ __all__ = [
     "JobRunRepository",
     "EnforcementRepository",
     "SupportRepository",
+    "SupportAssistRepository",
     "VpncheckReportRepository",
 ]
